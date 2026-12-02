@@ -1,144 +1,143 @@
-import sqlite3
-import csv
 import datetime as dt
+import logging 
 import os
 import shutil
+import sqlite3
+from contextlib import closing
+
+from cryptography.fernet import InvalidToken 
 
 from crypto_utils import decrypt_message, encrypt_message
-from config import DB_PATH
+from config import DB_PATH, VAULT_FILE
 
+#log col nome del modulo corrente
+log = logging.getLogger(__name__)
+
+def _get_curr_date():
+    return dt.date.today().strftime("%d/%m/%Y")
+
+#return oggetto di connessione al db
+def _connect():
+    return sqlite3.connect(DB_PATH)
+
+#inizializzazione del database sqlite3 con context manager e close 
+# (termina connessione in caso di errori senza problemi)
 def init_storage():
     try:
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS passwords (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT NOT NULL,
-            date TEXT NOT NULL
-            )
-        """)
-        conn.commit()
-        conn.close()
-        return True
-    except Exception:
+#doppio context manager, esterno per chiusura connessione garantita
+#interno per garantire che vengano salvati i dati oppure non ci siano problemi in caso non 
+#vengano salvati
+        with closing(_connect()) as conn, conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS passwords (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL,
+                password TEXT NOT NULL,
+                date TEXT NOT NULL
+                )
+            """)
+            return True
+    except sqlite3.Error:
+        log.exception("Failed to initialize storage")
         return False 
 
-def get_all(key):
-    results = []
+def list_entries(search = ""):
     if not os.path.exists(DB_PATH):
-        return results
+        return []
+    query = "SELECT id,username,date FROM passwords"
+    params = ()
+    if search:
+        query += "WHERE username LIKE ? ESCAPE \\"
+        escaped = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        params = (f"%{escaped}%",)
+    query += " ORDER BY id ASC"
     try:
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT id,username,password, date FROM passwords """)
-        rows = cursor.fetchall()
-        conn.close()
+        with closing(_connect()) as conn:
+            rows = conn.execute(query, params).fetchall()
+    except sqlite3.Error:
+        log.exception("list_entries fallita")
+        return []
+    return [{"id": r[0], "username": r[1], "date": r[2]} for r in rows]
 
-        for row in rows:
-            try:
-                decrypted_pwd = decrypt_message(row[2],key)
-                results.append({
-                    "id":row[0],
-                    "username":row[1],
-                    "password":decrypted_pwd,
-                    "date":row[3],
-                    })
-            except Exception:
-                continue
-    except Exception:
-        return[]
-    return results
+def get_password(record_id,key):
+    try: 
+        with closing(_connect()) as conn:
+            row = conn.execute(
+                "SELECT password FROM passwords WHERE id = ?",(record_id,)
+            ).fetchone()
+    except sqlite3.Error:
+        log.exception("Errore di lettura password")
+        return None
+    if row is None:
+        return None
+    try: 
+        return decrypt_message(row[0],key)
+    except InvalidToken:
+        log.error("Decifratura fallita per id =%s (errore chiave o dato compromesso)",record_id)
+        raise 
 
 
 
 def add(username, password, key):
     try:
         init_storage()
-        encrypted_pwd = encrypt_message(password, key).decode()
-
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute(
-            "INSERT INTO passwords (username,password,date) VALUES (?,?,?)",
-            (username,encrypted_pwd, _get_current_date())
-        )
-        conn.commit()
-        conn.close()
-        return True
-    except Exception:
-        return False 
-
-def update(target_index, new_username, new_password, key):
-    if not os.path.exists(DB_PATH):
-        return False 
-    try:
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-
-        cursor.execute(
-            "SELECT id FROM passwords ORDER BY id ASC"
-        )
-        rows = cursor.fetchall()
-
-        if 0>= target_index < len(rows):
-            record_id = rows[target_index][0]
-            encrypted_pwd = encrypt_message(new_password, key).decode()
-
-            cursor.execute(
-                "UPDATE passwords SET username = ?, password = ?, date = ? WHERE id = ?",
-                (new_username,encrypted_pwd,_get_current_date(),record_id)
+        encrypted = encrypt_message(password, key)
+        with closing(_connect())as conn,conn:
+            conn.execute(
+                "INSERT INTO passwords (username,password,date) VALUES (?,?,?)",
+                (username,encrypted, _get_curr_date())
             )
-            conn.commit()
-            conn.close()
             return True
-        conn.close()
-        return False
-    except Exception:
+    except sqlite3.Error:
+        log.exception("failed to add password")
+        return False 
+
+def update(record_id, new_username, new_password, key):
+    if not os.path.exists(DB_PATH):
+        return False 
+    try:
+        encrypted = encrypt_message(new_password,key)
+        with closing(_connect()) as conn,conn:
+            cur = conn.execute(
+                "UPDATE passwords SET username = ?, password = ?, date = ?, WHERE id = ?",
+                (new_username, encrypted, encrypted, _get_curr_date(), record_id),
+            )
+            return cur.rowcount == 1
+    except sqlite3.Error:
+        log.exception("Failed delete")
         return False
 
 
-def delete(target_index):
+def delete(record_id):
 
     if not os.path.exists(DB_PATH):
         return False
     try:
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute("SELECT id FROM passwords ORDER BY id ASC")
-        rows = cursor.fetchall()
-
-        if 0<= target_index < len(rows):
-            record_id = rows[target_index][0]
-
-            cursor.execute("DELETE FROM passwords WHERE id = ?",(record_id,))
-            conn.commit()
-            conn.close()
-            return True
-        conn.close()
-        return False
-    except Exception:
+        with closing(_connect()) as conn,conn:
+            cur = conn.execute("DELETE FROM passwords WHERE id = ?", (record_id,))
+            return cur.rowcount == 1 
+    except sqlite3.Error:
+        log.exception("Delete fallita")
         return False 
 
 
 def export_backup(destination_path):
-    try:
-        if os.path.exists(DB_PATH):
-            shutil.copy(DB_PATH, destination_path)
-            return True
-        return False 
-    except Exception:
+    if not os.path.exists(DB_PATH) or not os.path.exists(VAULT_FILE):
         return False
+    try:
+        with closing(_connect()) as src, closing(sqlite3.connect(destination_path)) as dst:
+            src.backup(dst)
+        shutil.copy(VAULT_FILE, destination_path + ".vault")
+        return True 
+    except (sqlite3.Error,OSError):
+        log.exception("Export_backup failed")
+        return False 
 
-def _get_current_date():
-    today = dt.datetime.now()
-    return f"{str(today.day).zfill(2)}/{str(today.month).zfill(2)}/{today.year}"
 
 #legacy mapping
 
 initialize_db = init_storage
-get_all_passwords = get_all
+get_all_passwords = list_entries
 add_password = add
 update_password = update
 delete_password_index = delete
